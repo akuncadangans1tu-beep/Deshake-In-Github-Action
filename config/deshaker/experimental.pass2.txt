@@ -1,0 +1,6 @@
+# UNVERIFIED, BEST-EFFORT ONLY. Used only when allow_experimental=true.
+# These are plausible Deshaker parameter layouts, NOT confirmed against the plugin.
+# They may be rejected, or accepted but not actually configure Pass 2 -> check the output!
+# Always prefer default.pass2.txt with your own exported string.
+16 1 30 1 0 0 0 0 0 0 0 0 0 0 0 0 1000 1000 1000 1000 1 0 0 2 1 20 400 4 0 1 0 0 0 0
+2 1 30 1 0 0 0 0 0 0 0 0 0 0 0 0 1000 1000 1000 1000 1 0 0 2 1 20 400 4 0 1 0 0 0 0

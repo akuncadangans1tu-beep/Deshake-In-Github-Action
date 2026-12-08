@@ -1,0 +1,4 @@
+# One candidate per line, tried top-to-bottom.
+# DEFAULT = do not call Config() at all -> Deshaker factory settings, which are Pass 1.
+# Replace with your own exported Pass 1 string if you want custom detection settings.
+DEFAULT

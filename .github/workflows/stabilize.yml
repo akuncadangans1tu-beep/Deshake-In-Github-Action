@@ -1,0 +1,181 @@
+name: Stabilize video
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Stabilizer engine"
+        type: choice
+        options: [vidstab, deshaker]
+        default: vidstab
+      source:
+        description: "Path di repo (input/clip.mp4) ATAU direct http(s) URL ke file video"
+        type: string
+        required: true
+        default: "input/clip.mp4"
+      preset:
+        description: "Kekuatan stabilisasi (vidstab)"
+        type: choice
+        options: [light, medium, strong]
+        default: medium
+      deshaker_profile:
+        description: "Nama profile: config/deshaker/<profile>.pass1.txt + .pass2.txt"
+        type: string
+        default: default
+      allow_experimental:
+        description: "Deshaker: izinkan config Pass 2 best-effort (belum terverifikasi)"
+        type: boolean
+        default: false
+      limit_seconds:
+        description: "Potong ke N detik (0 = full)"
+        type: string
+        default: "60"
+      max_height:
+        description: "Downscale ke tinggi ini (0 = giữ asli)"
+        type: string
+        default: "1080"
+      crf:
+        description: "x264 CRF (makin kecil makin bagus, file makin besar)"
+        type: string
+        default: "18"
+      x264_preset:
+        description: "x264 speed preset"
+        type: choice
+        options: [ultrafast, superfast, veryfast, faster, fast, medium, slow]
+        default: medium
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stabilize-${{ github.ref }}-${{ github.event.inputs.engine }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------ vid.stab
+  vidstab:
+    if: ${{ github.event.inputs.engine == 'vidstab' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg (must have libvidstab)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          if ! ffmpeg -hide_banner -filters | grep -q vidstabdetect; then
+            echo "::notice::distro ffmpeg lacks libvidstab, fetching static build"
+            mkdir -p .tools && cd .tools
+            curl -fL --retry 3 -o ff.tar.xz \
+              https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+            tar xf ff.tar.xz
+            echo "$PWD/$(ls -d ffmpeg-*-linux64-gpl)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify filters
+        run: |
+          ffmpeg -hide_banner -version | head -n 1
+          ffmpeg -hide_banner -filters | grep vidstab
+
+      - name: Stabilize (vid.stab)
+        env:
+          SOURCE: ${{ github.event.inputs.source }}
+          PRESET: ${{ github.event.inputs.preset }}
+          LIMIT_SECONDS: ${{ github.event.inputs.limit_seconds }}
+          MAX_HEIGHT: ${{ github.event.inputs.max_height }}
+          CRF: ${{ github.event.inputs.crf }}
+          X264_PRESET: ${{ github.event.inputs.x264_preset }}
+        run: |
+          python scripts/vidstab.py \
+            --source "$SOURCE" \
+            --preset "$PRESET" \
+            --limit-seconds "$LIMIT_SECONDS" \
+            --max-height "$MAX_HEIGHT" \
+            --crf "$CRF" \
+            --x264-preset "$X264_PRESET" \
+            --work work \
+            --out output/stabilized_vidstab.mp4
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stabilized-vidstab
+          path: |
+            output/
+            work/transforms.trf
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+  # ------------------------------------------------------------------ Deshaker
+  deshaker:
+    if: ${{ github.event.inputs.engine == 'deshaker' }}
+    runs-on: windows-latest
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache tools
+        uses: actions/cache@v4
+        with:
+          path: .tools
+          key: stabilize-tools-v1-${{ runner.os }}
+
+      - name: Fetch VirtualDub2 + Deshaker + FFmpeg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./tools/get-deps.ps1 -Dest ".tools" -VendorDir "vendor"
+
+      - name: Stabilize (Deshaker)
+        env:
+          SOURCE: ${{ github.event.inputs.source }}
+          PROFILE: ${{ github.event.inputs.deshaker_profile }}
+          ALLOW_EXPERIMENTAL: ${{ github.event.inputs.allow_experimental }}
+          LIMIT_SECONDS: ${{ github.event.inputs.limit_seconds }}
+          MAX_HEIGHT: ${{ github.event.inputs.max_height }}
+          CRF: ${{ github.event.inputs.crf }}
+          X264_PRESET: ${{ github.event.inputs.x264_preset }}
+        run: |
+          $pyArgs = @(
+            'scripts/deshaker.py',
+            '--source',       $env:SOURCE,
+            '--vdub-dir',     '.tools/virtualdub',
+            '--plugin-dir',   '.tools/deshaker',
+            '--profile',      $env:PROFILE,
+            '--limit-seconds',$env:LIMIT_SECONDS,
+            '--max-height',   $env:MAX_HEIGHT,
+            '--crf',          $env:CRF,
+            '--x264-preset',  $env:X264_PRESET,
+            '--work',         'work',
+            '--out',          'output/stabilized_deshaker.mp4'
+          )
+          if ($env:ALLOW_EXPERIMENTAL -eq 'true') { $pyArgs += '--allow-experimental' }
+          python @pyArgs
+
+      - name: Upload result + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stabilized-deshaker
+          path: |
+            output/
+            work/*.jobs
+            work/*.console.txt
+            work/*.log
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0

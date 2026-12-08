@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-Headless Deshaker (VirtualDub plugin) driver for GitHub-hosted Windows runners.
+Deshaker (VirtualDub plugin) driver for GitHub-hosted Windows runners.
 
-Strategy:
-  1. normalize input with ffmpeg (CFR / trim / scale) + split audio
-  2. locate VirtualDub console exe + matching-bitness Deshaker .vdf, install plugin
-  3. probe the exact filter name, then run Deshaker PASS 1 (null video pass -> motion log)
-  4. run PASS 2 -> AVI (tries lossless codecs, falls back to uncompressed if disk allows)
-  5. encode to MP4 and mux the original audio back
+The Config() string is GENERATED from the official 67-field, '|'-separated spec
+(documented under "Script Parameters" on guthspot.se and implemented by
+FssProc / ScriptConfig in github.com/gu-t/Deshaker). No GUI export needed.
 
-Deshaker's Config() string is an opaque list of numbers, so it is NOT generated here:
-it is read from config/deshaker/<profile>.pass{1,2}.txt (one candidate per line).
+Field #2  = pass number (1/2)
+Field #25 = log file path  -> we point it at work/deshaker.log for BOTH passes
+Filter name in VirtualDub = "Deshaker v3.1"
 """
 from __future__ import annotations
 
@@ -21,37 +19,89 @@ from pathlib import Path
 
 import common as C
 
-FILTER_NAMES = [
-    "deshaker (3.0)", "Deshaker (3.0)", "deshaker (3.0.0)",
-    "Deshaker", "deshaker", "deshaker (2.7)", "deshaker (2.6)",
-]
-EXES = [("vdub64.exe", 64), ("vdub.exe", 32), ("VirtualDub64.exe", 64), ("VirtualDub.exe", 32)]
+FILTER_NAMES = ["Deshaker v3.1", "Deshaker v3.0", "deshaker (3.1)",
+                "deshaker (3.0)", "Deshaker", "deshaker"]
+EXES = [("vdub64.exe", 64), ("vdub.exe", 32),
+        ("VirtualDub64.exe", 64), ("VirtualDub.exe", 32)]
 COMPRESSIONS = [("FFV1", "0x31564646"), ("UtVideo YUV420", "0x30594C55"), ("uncompressed", None)]
 
-HELP_PASS1 = """
-=== Deshaker PASS 1 failed ===
-Check, in order:
- 1. Bitness: a 64-bit VirtualDub needs a 64-bit Deshaker.vdf (plugins64), 32-bit -> plugins32.
- 2. Filter name: open VirtualDub > Video > Filters > Add, copy the EXACT name and put it
-    as the first line of config/deshaker/filter_name.txt
- 3. Pass 1 config must really be "Pass 1". Leave default.pass1.txt as DEFAULT to use
-    Deshaker's factory settings (which are Pass 1).
- 4. Read the uploaded artifact: work/probe.console.txt and work/pass1.console.txt
-"""
+PARAM_ORDER = [
+    "version", "pass", "block_size", "search_range", "par_src", "par_src_sel", "par_dst", "par_dst_sel",
+    "dest_w", "dest_h", "stop_scale", "match_pixel_inc", "smooth_x", "smooth_y", "smooth_rot", "smooth_zoom",
+    "pixels_off_discard", "video_output", "edge_comp", "resample", "skip_frame_pct", "initial_search_range",
+    "discard_match", "discard_2nd", "log_file", "log_append", "ignore_outside", "out_l", "out_r", "out_t",
+    "out_b", "ignore_inside", "in_l", "in_r", "in_t", "in_b", "interlaced", "tff", "extra_zoom", "limit_x",
+    "limit_y", "limit_rot", "limit_zoom", "use_old", "use_future", "old_frames", "future_frames",
+    "follow_outside", "deep_analysis", "rolling_shutter", "interlaced_prog", "dest_same_as_src",
+    "soft_borders", "extrapolate", "edge_transition_px", "abs_pixels_discard", "remember_discarded",
+    "ers_amount", "detect_rot", "detect_zoom", "scene_threshold", "adaptive_zoom_smooth",
+    "adaptive_zoom_amount", "discard_pixel_diff", "detect_scenes", "use_color_mask", "mask_color",
+]
 
-HELP_PASS2 = """
-=== Deshaker PASS 2 failed / no config available ===
-Deshaker's Config("...") string is version-specific and cannot be guessed reliably.
-Export yours once (5 minutes, on any Windows PC):
- 1. Install VirtualDub2 + Deshaker, open any clip.
- 2. Video > Filters > Add > deshaker > set "Pass 2" + your settings > OK.
- 3. File > Save processing settings... > save as my.vdscript
- 4. Open my.vdscript, copy the string inside
-      VirtualDub.video.filters.instance[0].Config("HERE")
-    into config/deshaker/default.pass2.txt (one line, no quotes), commit.
- 5. Keep the log-file setting identical between Pass 1 and Pass 2.
-Optional: re-run with allow_experimental=true to try unverified best-effort strings.
-"""
+# Deshaker 3.1 factory defaults (config version 19)
+DEFAULTS = dict(
+    version=19, block_size=30, search_range=4, par_src=1, par_src_sel=0, par_dst=1, par_dst_sel=0,
+    dest_w=640, dest_h=480, stop_scale=1, match_pixel_inc=2, smooth_x=1000, smooth_y=1000,
+    smooth_rot=1000, smooth_zoom=1000, pixels_off_discard=4, video_output=1, edge_comp=0, resample=2,
+    skip_frame_pct=8, initial_search_range=30, discard_match=300, discard_2nd=4, log_append=0,
+    ignore_outside=0, out_l=0, out_r=0, out_t=0, out_b=0, ignore_inside=0, in_l=0, in_r=0, in_t=0,
+    in_b=0, interlaced=0, tff=0, extra_zoom=1, limit_x=15, limit_y=15, limit_rot=5, limit_zoom=15,
+    use_old=0, use_future=0, old_frames=30, future_frames=30, follow_outside=0, deep_analysis=0,
+    rolling_shutter=0, interlaced_prog=0, dest_same_as_src=1, soft_borders=0, extrapolate=0,
+    edge_transition_px=10, abs_pixels_discard=1000, remember_discarded=1, ers_amount=88,
+    detect_rot=1, detect_zoom=1, scene_threshold=20, adaptive_zoom_smooth=5000,
+    adaptive_zoom_amount=100, discard_pixel_diff=20, detect_scenes=1, use_color_mask=0,
+    mask_color="ff00ff",
+)
+
+# edge_comp: 0 none, 1 adaptive zoom average, 3 fixed zoom, 4 adaptive+fixed, 6 adaptive zoom full
+PRESETS = {
+    "light": dict(smooth_x=500, smooth_y=500, smooth_rot=500, smooth_zoom=500, edge_comp=1,
+                  use_old=1, use_future=1, old_frames=15, future_frames=15,
+                  soft_borders=1, extrapolate=1),
+    "medium": dict(smooth_x=1000, smooth_y=1000, smooth_rot=1000, smooth_zoom=1000, edge_comp=6,
+                   use_old=1, use_future=1, old_frames=20, future_frames=20,
+                   soft_borders=1, extrapolate=1),
+    "strong": dict(smooth_x=3000, smooth_y=3000, smooth_rot=3000, smooth_zoom=3000, edge_comp=6,
+                   use_old=1, use_future=1, old_frames=30, future_frames=30,
+                   soft_borders=1, extrapolate=1, limit_x=30, limit_y=30, limit_rot=10, limit_zoom=30),
+}
+PRESETS["default"] = PRESETS["medium"]
+
+
+def make_config(pass_no: int, log_path: Path, preset: str, rolling_shutter: float = 0) -> str:
+    v = dict(DEFAULTS)
+    v.update(PRESETS.get(preset, PRESETS["medium"]))
+    v["pass"] = pass_no
+    v["log_file"] = str(log_path)
+    if rolling_shutter > 0:
+        v["rolling_shutter"] = 1
+        v["ers_amount"] = rolling_shutter
+    if pass_no == 1:
+        v["video_output"] = 0          # no motion-vector rendering needed for a null pass
+    s = "|".join(str(v[n]) for n in PARAM_ORDER)
+    assert len(s.split("|")) == 67
+    return s
+
+
+def load_override(path: Path, pass_no: int, log_path: Path):
+    """Optional user-supplied raw config line; pass no. and log path are forced to match."""
+    if not path.is_file():
+        return None
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "|" not in s:
+            continue
+        f = s.split("|")
+        if len(f) == 67:
+            f[1] = str(pass_no)
+            f[24] = str(log_path)
+            if pass_no == 1:
+                f[17] = "0"
+            return "|".join(f)
+        C.log("WARNING: %s has %d fields (expected 67); using it verbatim" % (path.name, len(f)))
+        return s
+    return None
 
 
 def sylia_path(p) -> str:
@@ -60,17 +110,6 @@ def sylia_path(p) -> str:
 
 def looks64(p: Path) -> bool:
     return any("64" in part.lower() for part in p.parts[-3:])
-
-
-def read_candidates(path: Path):
-    if not path.is_file():
-        return []
-    out = []
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        s = line.strip()
-        if s and not s.startswith("#"):
-            out.append(s)
-    return out
 
 
 def pick_runtime(vdub_dir: Path, plugin_dir: Path):
@@ -93,8 +132,7 @@ def pick_runtime(vdub_dir: Path, plugin_dir: Path):
 
 
 def install_plugin(exe: Path, bits: int, plugin: Path):
-    folders = ["plugins64"] if bits == 64 else ["plugins32", "plugins"]
-    for folder in folders:
+    for folder in (["plugins64"] if bits == 64 else ["plugins32", "plugins"]):
         d = exe.parent / folder
         d.mkdir(parents=True, exist_ok=True)
         shutil.copy2(plugin, d / plugin.name)
@@ -110,7 +148,7 @@ def probe_script(src: Path, name: str) -> str:
     ]) + "\n"
 
 
-def build_script(src: Path, name: str, config, out_avi, fourcc, null_pass: bool) -> str:
+def build_script(src: Path, name: str, config: str, out_avi, fourcc, null_pass: bool) -> str:
     lines = [
         'VirtualDub.Open("%s");' % sylia_path(src),
         "VirtualDub.audio.SetSource(0);",
@@ -120,9 +158,9 @@ def build_script(src: Path, name: str, config, out_avi, fourcc, null_pass: bool)
         "VirtualDub.video.filters.Clear();",
         'VirtualDub.video.filters.Add("%s");' % name,
     ]
-    if config and config.upper() != "DEFAULT":
-        lines.append('VirtualDub.video.filters.instance[0].Config("%s");'
-                     % config.replace('"', '\\"'))
+    # escape exactly like Deshaker's own FssProc does when saving a .vcf
+    cfg = config.replace("\\", "\\\\").replace('"', '\\"')
+    lines.append('VirtualDub.video.filters.instance[0].Config("%s");' % cfg)
     if null_pass:
         lines.append("VirtualDub.RunNullVideoPass();")
     else:
@@ -137,26 +175,8 @@ def run_script(exe: Path, text: str, work: Path, tag: str, timeout: int):
     script = work / ("%s.jobs" % tag)
     script.write_text(text, encoding="utf-8")
     proc = C.run([exe, "/s", script], cwd=work, check=False, capture=True, timeout=timeout)
-    # .txt on purpose: *.log in work/ is reserved for Deshaker's motion log
     (work / ("%s.console.txt" % tag)).write_text(proc.stdout or "", encoding="utf-8")
     return proc
-
-
-def log_snapshot(dirs):
-    snap = {}
-    for d in dirs:
-        try:
-            for p in Path(d).glob("*.log"):
-                st = p.stat()
-                snap[str(p)] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            pass
-    return snap
-
-
-def new_logs(before, dirs):
-    after = log_snapshot(dirs)
-    return [k for k, v in after.items() if before.get(k) != v]
 
 
 def frames_of(path: Path) -> int:
@@ -175,9 +195,10 @@ def main():
     ap.add_argument("--source", required=True)
     ap.add_argument("--vdub-dir", required=True)
     ap.add_argument("--plugin-dir", required=True)
-    ap.add_argument("--profile", default="default")
+    ap.add_argument("--profile", default="default", help="default | light | medium | strong")
     ap.add_argument("--config-dir", default="config/deshaker")
-    ap.add_argument("--allow-experimental", action="store_true")
+    ap.add_argument("--allow-experimental", action="store_true", help="deprecated, ignored")
+    ap.add_argument("--rolling-shutter", type=float, default=0, help="0=off, else amount in %% (e.g. 88)")
     ap.add_argument("--work", default="work")
     ap.add_argument("--out", default="output/stabilized_deshaker.mp4")
     ap.add_argument("--limit-seconds", type=float, default=0)
@@ -187,6 +208,9 @@ def main():
     ap.add_argument("--vdub-timeout", type=int, default=12000)
     a = ap.parse_args()
 
+    if a.allow_experimental:
+        C.log("NOTE: --allow-experimental is deprecated; configs are now generated from the official spec.")
+
     t0 = time.time()
     work = Path(a.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -195,18 +219,12 @@ def main():
     cfg_dir = Path(a.config_dir)
     if not cfg_dir.is_absolute():
         cfg_dir = C.ROOT / cfg_dir
-
-    names = read_candidates(cfg_dir / "filter_name.txt") + FILTER_NAMES
-    pass1 = read_candidates(cfg_dir / ("%s.pass1.txt" % a.profile)) or ["DEFAULT"]
-    pass2 = read_candidates(cfg_dir / ("%s.pass2.txt" % a.profile))
-    config_source = "user profile"
-    if not pass2:
-        if a.allow_experimental:
-            pass2 = read_candidates(cfg_dir / "experimental.pass2.txt")
-            config_source = "UNVERIFIED best-effort defaults - verify the result visually!"
-            C.log("WARNING: " + config_source)
-        if not pass2:
-            raise SystemExit(HELP_PASS2)
+    names = []
+    fn = cfg_dir / "filter_name.txt"
+    if fn.is_file():
+        names += [l.strip() for l in fn.read_text(encoding="utf-8-sig").splitlines()
+                  if l.strip() and not l.strip().startswith("#")]
+    names += FILTER_NAMES
 
     exe, bits, plugin = pick_runtime(Path(a.vdub_dir).resolve(), Path(a.plugin_dir).resolve())
     C.log("VirtualDub: %s (%d-bit) | plugin: %s" % (exe, bits, plugin))
@@ -215,7 +233,18 @@ def main():
     src = C.fetch_source(a.source, work)
     prep = C.normalize(src, work, a.limit_seconds, a.max_height)
 
-    watch = [work, exe.parent, Path.home()]
+    log_path = work / "deshaker.log"
+    if log_path.exists():
+        log_path.unlink()
+
+    ov1 = load_override(cfg_dir / ("%s.pass1.txt" % a.profile), 1, log_path)
+    ov2 = load_override(cfg_dir / ("%s.pass2.txt" % a.profile), 2, log_path)
+    cfg1 = ov1 or make_config(1, log_path, a.profile, a.rolling_shutter)
+    cfg2 = ov2 or make_config(2, log_path, a.profile, a.rolling_shutter)
+    C.log("config source: pass1=%s pass2=%s" % ("override" if ov1 else "generated",
+                                               "override" if ov2 else "generated"))
+    C.log("pass2 config: " + cfg2)
+
     chosen = None
     for variant in ("mp4", "avi"):
         if variant == "mp4":
@@ -232,59 +261,60 @@ def main():
             if pr.returncode != 0:
                 C.log("filter name rejected: %s" % name)
                 continue
-            for cfg in pass1:
-                before = log_snapshot(watch)
-                p1 = run_script(exe, build_script(current, name, cfg, None, None, True),
-                                work, "pass1", a.vdub_timeout)
-                logs = new_logs(before, watch)
-                if p1.returncode == 0 and logs:
-                    chosen = {"input": current, "name": name, "pass1": cfg, "log": logs[0]}
-                    C.log("PASS 1 OK | filter=%s | log=%s" % (name, logs[0]))
-                    break
-                C.log("pass 1 failed (name=%s rc=%s logs=%s)" % (name, p1.returncode, logs))
-            if chosen:
+            p1 = run_script(exe, build_script(current, name, cfg1, None, None, True),
+                            work, "pass1", a.vdub_timeout)
+            if p1.returncode == 0 and log_path.exists() and log_path.stat().st_size > 0:
+                chosen = {"input": current, "name": name}
+                C.log("PASS 1 OK | filter=%s | log=%s (%d bytes)"
+                      % (name, log_path, log_path.stat().st_size))
                 break
+            C.log("pass 1 failed (name=%s rc=%s log_exists=%s)"
+                  % (name, p1.returncode, log_path.exists()))
         if chosen:
             break
+
     if not chosen:
-        raise SystemExit(HelpPass1 := HELP_PASS1)
+        raise SystemExit(
+            "Deshaker PASS 1 failed. Check work/probe.console.txt and work/pass1.console.txt\n"
+            "- plugin bitness must match VirtualDub (plugins32 vs plugins64)\n"
+            "- filter name in VirtualDub 3.1 is 'Deshaker v3.1'\n"
+            "- log path must be writable: %s" % log_path)
 
     nframes = frames_of(chosen["input"]) or max(prep["frames"], 1)
     est_gb = prep["width"] * prep["height"] * 3 * nframes / (1024 ** 3)
 
     result = None
-    for cfg in pass2:
-        for label, fourcc in COMPRESSIONS:
-            if fourcc is None:
-                free = C.free_gb(work)
-                if est_gb > 0.5 * free:
-                    C.log("skip uncompressed: needs ~%.1f GB, free %.1f GB" % (est_gb, free))
-                    continue
-            avi_out = work / "stabilized.avi"
-            if avi_out.exists():
-                avi_out.unlink()
-            p2 = run_script(exe, build_script(chosen["input"], chosen["name"], cfg,
-                                              avi_out, fourcc, False),
-                            work, "pass2", a.vdub_timeout)
-            if p2.returncode == 0 and avi_out.exists() and avi_out.stat().st_size > 1_000_000:
-                result = {"cfg": cfg, "compression": label, "avi": avi_out}
-                C.log("PASS 2 OK | compression=%s" % label)
-                break
-            C.log("pass 2 failed (compression=%s rc=%s)" % (label, p2.returncode))
-        if result:
+    for label, fourcc in COMPRESSIONS:
+        if fourcc is None:
+            free = C.free_gb(work)
+            if est_gb > 0.5 * free:
+                C.log("skip uncompressed: needs ~%.1f GB, free %.1f GB" % (est_gb, free))
+                continue
+        avi_out = work / "stabilized.avi"
+        if avi_out.exists():
+            avi_out.unlink()
+        p2 = run_script(exe, build_script(chosen["input"], chosen["name"], cfg2,
+                                          avi_out, fourcc, False),
+                        work, "pass2", a.vdub_timeout)
+        if p2.returncode == 0 and avi_out.exists() and avi_out.stat().st_size > 1_000_000:
+            result = {"compression": label, "avi": avi_out}
+            C.log("PASS 2 OK | compression=%s" % label)
             break
+        C.log("pass 2 failed (compression=%s rc=%s)" % (label, p2.returncode))
+
     if not result:
-        raise SystemExit(HELP_PASS2)
+        raise SystemExit("Deshaker PASS 2 failed. See work/pass2.console.txt in the artifact.")
 
     C.encode(result["avi"], prep["audio"], out, a.crf, a.x264_preset)
 
     C.write_report(out.parent, {
-        "engine": "Deshaker via VirtualDub (%d-bit)" % bits,
+        "engine": "Deshaker v3.1 via VirtualDub (%d-bit)" % bits,
         "filter_name": chosen["name"],
-        "config_source": config_source,
-        "pass1_config": chosen["pass1"][:120],
-        "pass2_config": result["cfg"][:120],
-        "motion_log": chosen["log"],
+        "profile": a.profile,
+        "config_source": "override" if ov2 else "generated from official 67-field spec",
+        "pass2_config": cfg2,
+        "motion_log": str(log_path),
+        "motion_log_kb": round(log_path.stat().st_size / 1024, 1),
         "intermediate_codec": result["compression"],
         "input_format": chosen["input"].suffix,
         "input_duration_s": prep["duration_in"],

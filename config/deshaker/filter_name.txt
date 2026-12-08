@@ -1,0 +1,3 @@
+# Optional: exact filter name as shown in VirtualDub's filter list.
+# Lines here are tried BEFORE the built-in candidates.
+# Example: deshaker (3.0)

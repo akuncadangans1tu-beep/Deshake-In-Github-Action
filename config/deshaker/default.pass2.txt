@@ -1,0 +1,10 @@
+# PASTE YOUR VERIFIED PASS 2 Config("...") STRING HERE (one line, without the quotes).
+#
+# How to get it (once, on any Windows PC):
+#   VirtualDub2 > open clip > Video > Filters > Add > deshaker > Pass 2 > OK
+#   File > Save processing settings... > my.vdscript
+#   copy the string inside VirtualDub.video.filters.instance[0].Config("...")
+#
+# Keep the log-file setting identical to Pass 1, otherwise Pass 2 finds no motion data.
+# While this file has no usable line, the job fails fast with instructions
+# (unless allow_experimental=true).
